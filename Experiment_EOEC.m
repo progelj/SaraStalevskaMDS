@@ -1,144 +1,211 @@
 % experiment_EOEC.m
-% EO vs EC classification — 6 feature methods, N_RUNS repeated experiments
-%
-% EO and EC are split into 4-second segments (no event annotations needed).
-% Saves after every single run — safe to interrupt and resume.
-% Run analyze_results.m separately for statistics and plots.
+% EO vs EC — 8 methods + intra-subject raw
+% Evaluation: 5-fold CV repeated 6 times = 30 accuracy values per method
+% Subject permutations saved at startup so resume is reproducible.
 %
 % Methods:
 %   1. Raw EEG segments
 %   2. Per-segment AR error
-%   3. EO recording AR model error
-%   4. EC recording AR model error
-%   5. All recordings AR model error
-%   6. EO+EC AR model error
+%   3. EO model
+%   4. EC model
+%   5. All data model
+%   6. EO+EC model
+%   7. Task T1/T2 model  (T1+T2 epochs from R03 R07 R11)
+%   8. Task all model    (T0+T1+T2 epochs from R03 R07 R11)
 
 addpath('C:\Users\saras\MATLAB\Projects\MASTER\toolboxes\eeglab2025.1.0');
 addpath('C:\Users\saras\MATLAB\Projects\MASTER\AR');
 [ALLEEG, EEG, CURRENTSET, ALLCOM] = eeglab('nogui');
 clear all; close all;
 
-preprocDir   = 'C:\Users\saras\MATLAB\Projects\MASTER\EEGnet\full_preprocessed';
-resultsFile  = 'C:\Users\saras\MATLAB\Projects\MASTER\EEGnet\results_EOEC.mat';
-N_RUNS       = 15;
-p            = 20;
-FS           = 160;
-nrSubjects   = 109;
-segSec       = 4;
-nSamples     = segSec * FS;     % 640
-nAR          = nSamples - p;   % 620
-nCh          = 19;
-nrClasses    = 2;
+preprocDir  = 'C:\Users\saras\MATLAB\Projects\MASTER\EEGnet\full_preprocessed';
+resultsFile = 'C:\Users\saras\MATLAB\Projects\MASTER\EEGnet\results_EOEC.mat';
+K_FOLDS     = 5;
+N_REPEATS   = 6;
+N_RUNS      = K_FOLDS * N_REPEATS;  % 30
+MAX_EPOCHS  = 30;
+p           = 20;
+FS          = 160;
+nrSubjects  = 109;
+segSec      = 4;
+nSamples    = segSec * FS;    % 640
+nAR         = nSamples - p;  % 620
+nCh         = 19;
+nrClasses   = 2;
+epochSec    = [0 4];          % used only for fitARfromEpochs
 
-method_names = {'Raw','Per-seg AR','EO model','EC model','All data','EO+EC'};
-n_methods    = numel(method_names);
+method_names = {'Raw','Per-seg AR','EO model','EC model', ...
+                'All data','EO+EC','Task T1/T2','Task all'};
+n_methods = numel(method_names);
+
+fold_starts = round(linspace(1, nrSubjects + 1, K_FOLDS + 1));
 
 if exist(resultsFile, 'file')
     fprintf('Resuming from saved results...\n');
-    load(resultsFile, 'accuracies');
+    load(resultsFile, 'accuracies', 'acc_intra', 'subj_perms');
+    if size(accuracies, 1) < N_RUNS
+        accuracies = [accuracies; zeros(N_RUNS - size(accuracies,1), size(accuracies,2))];
+        acc_intra  = [acc_intra;  zeros(N_RUNS - size(acc_intra,1),  1)];
+    end
+    if size(accuracies, 2) < n_methods
+        accuracies = [accuracies, zeros(N_RUNS, n_methods - size(accuracies,2))];
+    end
     startRun = find(all(accuracies == 0, 2), 1);
     if isempty(startRun)
-        fprintf('All %d runs already complete.\n', N_RUNS);
-        return;
+        fprintf('All %d runs already complete.\n', N_RUNS); return;
     end
     fprintf('Resuming from run %d\n', startRun);
 else
     accuracies = zeros(N_RUNS, n_methods);
-    startRun   = 1;
+    acc_intra  = zeros(N_RUNS, 1);
+    subj_perms = zeros(N_REPEATS, nrSubjects);
+    for rep = 1:N_REPEATS
+        subj_perms(rep,:) = randperm(nrSubjects);
+    end
+    startRun = 1;
+    save(resultsFile, 'accuracies', 'acc_intra', 'method_names', ...
+         'N_RUNS', 'K_FOLDS', 'N_REPEATS', 'subj_perms');
 end
 
-for run = startRun:N_RUNS
-    fprintf('\n=== Run %d / %d ===\n', run, N_RUNS);
+for rep = 1:N_REPEATS
+    idx = subj_perms(rep, :);
 
-    idx       = randperm(nrSubjects);
-    nTrain    = round(0.7 * nrSubjects);
-    trainSubj = idx(1:nTrain);
-    testSubj  = idx(nTrain+1:end);
+    for fold = 1:K_FOLDS
+        run = (rep - 1) * K_FOLDS + fold;
+        if run < startRun, continue; end
 
-    trX = initFeat(n_methods, nCh, nSamples, nAR);
-    teX = initFeat(n_methods, nCh, nSamples, nAR);
-    trY = [];  teY = [];
+        fprintf('\n=== Rep %d/%d  Fold %d/%d  (run %d/%d) ===\n', ...
+                rep, N_REPEATS, fold, K_FOLDS, run, N_RUNS);
 
-    for si = 1:nrSubjects
-        isTrain = ismember(si, trainSubj);
-        isTest  = ismember(si, testSubj);
-        if ~isTrain && ~isTest, continue; end
+        s = fold_starts(fold);
+        e = fold_starts(fold + 1) - 1;
+        testSubj  = idx(s:e);
+        trainSubj = idx([1:s-1, e+1:end]);
 
-        bEO   = fitARfromRec(preprocDir, si, [1],          nCh, FS, p);
-        bEC   = fitARfromRec(preprocDir, si, [2],          nCh, FS, p);
-        bEOEC = fitARfromRec(preprocDir, si, [1 2],        nCh, FS, p);
-        bAll  = fitARfromRec(preprocDir, si, [1 2 3 7 11], nCh, FS, p);
+        trX = initFeat(n_methods, nCh, nSamples, nAR);
+        teX = initFeat(n_methods, nCh, nSamples, nAR);
+        trY = [];  teY = [];
+        rawPerSubj = cell(nrSubjects, 1);
+        labPerSubj = cell(nrSubjects, 1);
 
-        subFeat = initFeat(n_methods, nCh, nSamples, nAR);
-        subY    = [];
+        for si = 1:nrSubjects
+            isTrain = ismember(si, trainSubj);
+            isTest  = ismember(si, testSubj);
+            if ~isTrain && ~isTest, continue; end
 
-        % cond 1 = EO (R01, label 1), cond 2 = EC (R02, label 2)
-        for cond = 1:2
-            fname = fullfile(preprocDir, sprintf('S%03dR%02d.mat', si, cond));
-            if ~exist(fname,'file'), continue; end
-            d = load(fname);
-            if d.EEG.srate ~= FS || size(d.EEG.data,1) ~= nCh, continue; end
+            bEO      = fitARfromRec(preprocDir, si, [1],          nCh, FS, p);
+            bEC      = fitARfromRec(preprocDir, si, [2],          nCh, FS, p);
+            bEOEC    = fitARfromRec(preprocDir, si, [1 2],        nCh, FS, p);
+            bAll     = fitARfromRec(preprocDir, si, [1 2 3 7 11], nCh, FS, p);
+            bTaskT   = fitARfromEpochs(preprocDir, si, [3 7 11], {'T1','T2'},       epochSec, nCh, FS, p);
+            bTaskAll = fitARfromEpochs(preprocDir, si, [3 7 11], {'T0','T1','T2'}, epochSec, nCh, FS, p);
 
-            nTp   = size(d.EEG.data, 2);
-            nSegs = floor(nTp / nSamples);
-            if nSegs == 0, continue; end
+            subFeat = initFeat(n_methods, nCh, nSamples, nAR);
+            subY    = [];
 
-            for seg = 1:nSegs
-                s   = (seg-1)*nSamples + 1;
-                e   = seg*nSamples;
-                raw = d.EEG.data(:, s:e);   % [nCh x nSamples]
+            % cond 1 = EO (R01, label 1), cond 2 = EC (R02, label 2)
+            for cond = 1:2
+                fname = fullfile(preprocDir, sprintf('S%03dR%02d.mat', si, cond));
+                if ~exist(fname,'file'), continue; end
+                d = load(fname);
+                if d.EEG.srate ~= FS || size(d.EEG.data,1) ~= nCh, continue; end
 
-                rawEp  = reshape(raw, nCh, nSamples, 1, 1);
-                epAR   = zeros(nCh, nAR);
-                epEO   = zeros(nCh, nAR);
-                epEC   = zeros(nCh, nAR);
-                epAll  = zeros(nCh, nAR);
-                epEOEC = zeros(nCh, nAR);
+                nTp   = size(d.EEG.data, 2);
+                nSegs = floor(nTp / nSamples);
+                if nSegs == 0, continue; end
 
-                for ch = 1:nCh
-                    sig = raw(ch,:)';
-                    b   = fitAR(sig, p);
-                    epAR(ch,:) = predictAR(sig, b, p)';
-                    if ~isempty(bEO),   epEO(ch,:)   = predictAR(sig, bEO(ch,:)',   p)'; end
-                    if ~isempty(bEC),   epEC(ch,:)   = predictAR(sig, bEC(ch,:)',   p)'; end
-                    if ~isempty(bAll),  epAll(ch,:)  = predictAR(sig, bAll(ch,:)',  p)'; end
-                    if ~isempty(bEOEC), epEOEC(ch,:) = predictAR(sig, bEOEC(ch,:)',p)'; end
+                for seg = 1:nSegs
+                    s2  = (seg-1)*nSamples + 1;
+                    e2  = seg*nSamples;
+                    raw = d.EEG.data(:, s2:e2);
+
+                    rawEp     = reshape(raw, nCh, nSamples, 1, 1);
+                    epAR      = zeros(nCh, nAR);
+                    epEO      = zeros(nCh, nAR);
+                    epEC      = zeros(nCh, nAR);
+                    epAll     = zeros(nCh, nAR);
+                    epEOEC    = zeros(nCh, nAR);
+                    epTaskT   = zeros(nCh, nAR);
+                    epTaskAll = zeros(nCh, nAR);
+
+                    for ch = 1:nCh
+                        sig = raw(ch,:)';
+                        b   = fitAR(sig, p);
+                        epAR(ch,:) = predictAR(sig, b, p)';
+                        if ~isempty(bEO),      epEO(ch,:)      = predictAR(sig, bEO(ch,:)',     p)'; end
+                        if ~isempty(bEC),      epEC(ch,:)      = predictAR(sig, bEC(ch,:)',     p)'; end
+                        if ~isempty(bAll),     epAll(ch,:)     = predictAR(sig, bAll(ch,:)',    p)'; end
+                        if ~isempty(bEOEC),    epEOEC(ch,:)    = predictAR(sig, bEOEC(ch,:)',   p)'; end
+                        if ~isempty(bTaskT),   epTaskT(ch,:)   = predictAR(sig, bTaskT(ch,:)',  p)'; end
+                        if ~isempty(bTaskAll), epTaskAll(ch,:) = predictAR(sig, bTaskAll(ch,:)',p)'; end
+                    end
+
+                    subFeat{1} = cat(4, subFeat{1}, rawEp);
+                    subFeat{2} = cat(4, subFeat{2}, reshape(epAR,     nCh, nAR, 1, 1));
+                    subFeat{3} = cat(4, subFeat{3}, reshape(epEO,     nCh, nAR, 1, 1));
+                    subFeat{4} = cat(4, subFeat{4}, reshape(epEC,     nCh, nAR, 1, 1));
+                    subFeat{5} = cat(4, subFeat{5}, reshape(epAll,    nCh, nAR, 1, 1));
+                    subFeat{6} = cat(4, subFeat{6}, reshape(epEOEC,   nCh, nAR, 1, 1));
+                    subFeat{7} = cat(4, subFeat{7}, reshape(epTaskT,  nCh, nAR, 1, 1));
+                    subFeat{8} = cat(4, subFeat{8}, reshape(epTaskAll,nCh, nAR, 1, 1));
+                    subY = [subY, cond];
                 end
-
-                subFeat{1} = cat(4, subFeat{1}, rawEp);
-                subFeat{2} = cat(4, subFeat{2}, reshape(epAR,   nCh, nAR, 1, 1));
-                subFeat{3} = cat(4, subFeat{3}, reshape(epEO,   nCh, nAR, 1, 1));
-                subFeat{4} = cat(4, subFeat{4}, reshape(epEC,   nCh, nAR, 1, 1));
-                subFeat{5} = cat(4, subFeat{5}, reshape(epAll,  nCh, nAR, 1, 1));
-                subFeat{6} = cat(4, subFeat{6}, reshape(epEOEC, nCh, nAR, 1, 1));
-                subY = [subY, cond];
             end
+
+            if isempty(subY), continue; end
+            for m = 1:n_methods
+                if isTrain, trX{m} = cat(4, trX{m}, subFeat{m});
+                else,        teX{m} = cat(4, teX{m}, subFeat{m}); end
+            end
+            if isTrain, trY = [trY, subY]; else teY = [teY, subY]; end
+            rawPerSubj{si} = subFeat{1};
+            labPerSubj{si} = subY;
         end
 
-        if isempty(subY), continue; end
+        trY_cat = categorical(trY', [1 2], {'EO','EC'});
+        teY_cat = categorical(teY', [1 2], {'EO','EC'});
+
         for m = 1:n_methods
-            if isTrain, trX{m} = cat(4, trX{m}, subFeat{m});
-            else,        teX{m} = cat(4, teX{m}, subFeat{m}); end
+            plotMode = 'none';
+            if run == 1 && m == 1, plotMode = 'training-progress'; end
+            inputSize      = [nCh, size(trX{m},2), 1];
+            [layers, opts] = EEGnet(inputSize, nrClasses, FS);
+            opts = trainingOptions('adam','Shuffle','every-epoch', ...
+                'MaxEpochs',MAX_EPOCHS,'miniBatchSize',50,'Verbose',true,'Plots',plotMode);
+            net  = trainNetwork(trX{m}, trY_cat, layers, opts);
+            pred = classify(net, teX{m});
+            accuracies(run,m) = sum(pred==teY_cat) / numel(teY_cat) * 100;
+            fprintf('  %-22s %.2f%%\n', method_names{m}, accuracies(run,m));
         end
-        if isTrain, trY = [trY, subY]; else teY = [teY, subY]; end
-    end
 
-    trY_cat = categorical(trY', [1 2], {'EO','EC'});
-    teY_cat = categorical(teY', [1 2], {'EO','EC'});
-
-    for m = 1:n_methods
-        inputSize  = [nCh, size(trX{m},2), 1];
-        [layers, opts] = EEGnet(inputSize, nrClasses, FS);
+        % intra-subject: segments split 70/30 within each subject
+        trXi = zeros(nCh, nSamples, 1, 0);
+        teXi = zeros(nCh, nSamples, 1, 0);
+        trYi = [];  teYi = [];
+        for si = 1:nrSubjects
+            if isempty(rawPerSubj{si}), continue; end
+            nSeg = size(rawPerSubj{si}, 4);
+            ii   = randperm(nSeg);
+            nTr2 = round(0.7 * nSeg);
+            trXi = cat(4, trXi, rawPerSubj{si}(:,:,:,ii(1:nTr2)));
+            teXi = cat(4, teXi, rawPerSubj{si}(:,:,:,ii(nTr2+1:end)));
+            trYi = [trYi, labPerSubj{si}(ii(1:nTr2))];
+            teYi = [teYi, labPerSubj{si}(ii(nTr2+1:end))];
+        end
+        trYi_cat = categorical(trYi', [1 2], {'EO','EC'});
+        teYi_cat = categorical(teYi', [1 2], {'EO','EC'});
+        [layers, opts] = EEGnet([nCh, nSamples, 1], nrClasses, FS);
         opts = trainingOptions('adam','Shuffle','every-epoch', ...
-            'MaxEpochs',10,'miniBatchSize',50,'Verbose',false,'Plots','none');
-        net  = trainNetwork(trX{m}, trY_cat, layers, opts);
-        pred = classify(net, teX{m});
-        accuracies(run,m) = sum(pred==teY_cat)/numel(teY_cat)*100;
-        fprintf('  %-20s %.2f%%\n', method_names{m}, accuracies(run,m));
-    end
+            'MaxEpochs',MAX_EPOCHS,'miniBatchSize',50,'Verbose',true,'Plots','none');
+        net  = trainNetwork(trXi, trYi_cat, layers, opts);
+        pred = classify(net, teXi);
+        acc_intra(run) = sum(pred==teYi_cat) / numel(teYi_cat) * 100;
+        fprintf('  %-22s %.2f%%  (intra-subject)\n', 'Raw intra-subj', acc_intra(run));
 
-    save(resultsFile, 'accuracies', 'method_names', 'N_RUNS');
-    fprintf('  Run %d saved.\n', run);
+        save(resultsFile, 'accuracies', 'acc_intra', 'method_names', ...
+             'N_RUNS', 'K_FOLDS', 'N_REPEATS', 'subj_perms');
+        fprintf('  Run %d saved.\n', run);
+    end
 end
 
 fprintf('\nAll runs complete. Run analyze_results.m for statistics.\n');
@@ -161,15 +228,39 @@ function betas = fitARfromRec(preprocDir, si, rec_list, nCh, FS, p)
         if ~exist(fname,'file'), continue; end
         d = load(fname);
         if d.EEG.srate ~= FS || size(d.EEG.data,1) ~= nCh, continue; end
-        for ch = 1:nCh
-            allSig{ch} = [allSig{ch}; d.EEG.data(ch,:)'];
+        for ch = 1:nCh, allSig{ch} = [allSig{ch}; d.EEG.data(ch,:)']; end
+    end
+    if all(cellfun(@isempty, allSig)), betas = []; return; end
+    betas = zeros(nCh, p);
+    for ch = 1:nCh
+        if ~isempty(allSig{ch}), betas(ch,:) = fitAR(allSig{ch}, p)'; end
+    end
+end
+
+function betas = fitARfromEpochs(preprocDir, si, rec_list, epoch_types, epochSec, nCh, FS, p)
+    allSig   = cell(nCh, 1);
+    for ch = 1:nCh, allSig{ch} = []; end
+    nSamples = round(diff(epochSec) * FS);
+    for rec_nr = rec_list
+        fname = fullfile(preprocDir, sprintf('S%03dR%02d.mat', si, rec_nr));
+        if ~exist(fname,'file'), continue; end
+        d = load(fname);
+        if d.EEG.srate ~= FS || size(d.EEG.data,1) ~= nCh, continue; end
+        for et = 1:numel(epoch_types)
+            EEG_ep = pop_epoch(d.EEG, {epoch_types{et}}, epochSec);
+            if EEG_ep.trials == 0, continue; end
+            [nChD, nTpD, nTrD] = size(EEG_ep.data);
+            if nTpD ~= nSamples || nChD ~= nCh, continue; end
+            for tr = 1:nTrD
+                for ch = 1:nCh
+                    allSig{ch} = [allSig{ch}; EEG_ep.data(ch,:,tr)'];
+                end
+            end
         end
     end
     if all(cellfun(@isempty, allSig)), betas = []; return; end
     betas = zeros(nCh, p);
     for ch = 1:nCh
-        if ~isempty(allSig{ch})
-            betas(ch,:) = fitAR(allSig{ch}, p)';
-        end
+        if ~isempty(allSig{ch}), betas(ch,:) = fitAR(allSig{ch}, p)'; end
     end
 end
